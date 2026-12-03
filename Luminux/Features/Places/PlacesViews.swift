@@ -20,6 +20,7 @@ struct PlacesPage: View {
     /// The map is created once the page has turned in: setting MapKit up the first time takes long enough to drop
     /// frames in the middle of the page's entrance.
     @State private var showsMap = false
+    @State private var folderColumns = 2
 
     var body: some View {
         Group {
@@ -32,7 +33,7 @@ struct PlacesPage: View {
                 }
                 .padding(.horizontal, MetroMetrics.margin)
             } else {
-                ScrollView {
+                FeatherScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         if journal.places.isEmpty {
                             Text(journal.isBuilt
@@ -49,7 +50,6 @@ struct PlacesPage: View {
                     }
                     .padding(.bottom, 24)
                 }
-                .scrollIndicators(.hidden)
                 .padding(.horizontal, MetroMetrics.margin)
             }
         }
@@ -123,7 +123,7 @@ struct PlacesPage: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(TiltButtonStyle(touch: nil, size: .zero))
-                .metroFeather(row: 1 + min(index, 12))
+                .metroFeather(row: 1 + index, hingeX: MetroMetrics.margin)
                 .accessibilityElement(children: .combine)
             }
         }
@@ -131,19 +131,21 @@ struct PlacesPage: View {
 
     /// Every place as a folder tile: its newest photo, name and count.
     private var folders: some View {
-        ScrollView {
+        FeatherScrollView {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: MetroMetrics.gutter)], spacing: MetroMetrics.gutter) {
                 ForEach(Array(journal.places.enumerated()), id: \.element.id) { index, place in
                     Button { navigator.push(.place(place.id)) } label: { folder(place) }
                         .buttonStyle(TiltButtonStyle(touch: nil, size: .zero))
-                        .metroFeather(row: 1 + min(index / 2, 12), column: index % 2)
+                        .metroFeather(row: 1 + index / folderColumns, column: index % folderColumns)
                         .accessibilityLabel("\(journal.title(for: place)), \(place.count) photos")
                 }
             }
             .padding(.top, 8)
             .padding(.bottom, 24)
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+                folderColumns = max(Int(((width + MetroMetrics.gutter) / (140 + MetroMetrics.gutter)).rounded(.down)), 1)
+            }
         }
-        .scrollIndicators(.hidden)
     }
 
     private func folder(_ place: Place) -> some View {

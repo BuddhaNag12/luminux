@@ -113,3 +113,23 @@ struct WrapAroundTests {
         #expect(atTrailingClone.backgroundOffset == atNews.backgroundOffset)
     }
 }
+
+struct FeatherScrollTests {
+    @Test func tracksFirstVisibleRowWhenScrolledToEndOfList() {
+        let origin = FeatherRowOrigin(tracksPositions: true)
+        origin.updateViewport(offsetY: 0, height: 400)
+        for index in 0..<30 {
+            let minY = CGFloat(index) * 84
+            origin.record(row: 1 + index, minY: minY, maxY: minY + 72)
+        }
+        let top = origin.visibleBounds()
+        #expect(top.row == 1)
+        #expect(top.rows == 5)
+
+        // Scroll to the bottom of the list: rows 26...30 sit inside the 400 pt viewport.
+        origin.updateViewport(offsetY: 2100, height: 400)
+        let bottom = origin.visibleBounds()
+        #expect(bottom.row == 26)
+        #expect(bottom.rows == 5)
+    }
+}

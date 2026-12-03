@@ -31,6 +31,8 @@ nonisolated enum Feather {
 
     /// The coordinate space of a page in the stack, which scattering items zoom out from the centre of.
     static let pageSpace = "featherPage"
+    /// The coordinate space of a `FeatherScrollView`'s content, so row positions stay fixed during scroll.
+    static let scrollSpace = "featherScroll"
 
     /// Perspective as a fraction of the screen, so every item turns about the same vanishing point.
     static let depth: CGFloat = 0.75 / 900
@@ -92,6 +94,83 @@ struct FeatherContext: Equatable {
 final class FeatherRowOrigin {
     var row = 0
     var rows = Feather.visibleRows
+    let tracksPositions: Bool
+
+    private var offsetY: CGFloat = 0
+    private var viewportHeight: CGFloat = 0
+    private var positions: [Int: (minY: CGFloat, maxY: CGFloat)] = [:]
+    private var version = 0
+    private var computedVersion = -1
+
+    init(tracksPositions: Bool = false) {
+        self.tracksPositions = tracksPositions
+    }
+
+    func updateViewport(offsetY: CGFloat, height: CGFloat) {
+        guard self.offsetY != offsetY || self.viewportHeight != height else { return }
+        self.offsetY = offsetY
+        self.viewportHeight = height
+        version &+= 1
+    }
+
+    func record(row: Int, minY: CGFloat, maxY: CGFloat) {
+        guard tracksPositions, minY.isFinite, maxY.isFinite else { return }
+        if let existing = positions[row], existing.minY == minY, existing.maxY == maxY { return }
+        positions[row] = (minY, maxY)
+        version &+= 1
+    }
+
+    func visibleBounds() -> (row: Int, rows: Int) {
+        guard tracksPositions else { return (row, rows) }
+        guard computedVersion != version, viewportHeight > 0 else { return (row, rows) }
+        computedVersion = version
+        let top = offsetY
+        let bottom = offsetY + viewportHeight
+        var first = Int.max
+        var last = Int.min
+        for (candidate, span) in positions where span.maxY > top && span.minY < bottom {
+            if candidate < first { first = candidate }
+            if candidate > last { last = candidate }
+        }
+        if first <= last {
+            row = first
+            rows = max(last - first + 1, 1)
+        }
+        return (row, rows)
+    }
+}
+
+/// A vertical `ScrollView` that tracks which feathered rows sit inside the viewport so scrolled pages still stagger
+/// from the top of the screen when leaving and returning.
+struct FeatherScrollView<Content: View>: View {
+    @ViewBuilder var content: Content
+
+    @State private var origin = FeatherRowOrigin(tracksPositions: true)
+
+    private nonisolated struct Viewport: Equatable, Sendable {
+        let offsetY: Int
+        let height: Int
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                content
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .coordinateSpace(name: Feather.scrollSpace)
+        }
+        .scrollIndicators(.hidden)
+        .environment(\.featherRowOrigin, origin)
+        .onScrollGeometryChange(for: Viewport.self) { geometry in
+            Viewport(
+                offsetY: Int((geometry.contentOffset.y + geometry.contentInsets.top).rounded()),
+                height: Int(max(geometry.containerSize.height - geometry.contentInsets.top - geometry.contentInsets.bottom, 0).rounded())
+            )
+        } action: { _, viewport in
+            origin.updateViewport(offsetY: CGFloat(viewport.offsetY), height: CGFloat(viewport.height))
+        }
+    }
 }
 
 /// `zoom`: instead of turning, a covered page's items grow and fly outward from the screen's centre one at a time, in
@@ -203,8 +282,9 @@ private struct FeatherItem: ViewModifier {
     @Environment(\.featherFromBack) private var fromBack
 
     func body(content: Content) -> some View {
-        let visibleRow = row - (origin?.row ?? 0)
-        let rows = origin?.rows ?? Feather.visibleRows
+        let bounds = origin?.visibleBounds() ?? (row: 0, rows: Feather.visibleRows)
+        let visibleRow = row - bounds.row
+        let rows = bounds.rows
         let isOffScreen = visibleRow < -1 || visibleRow > rows + 1
         // With the zoom style a page being covered, or uncovered again, scatters instead of turning; the first page
         // opening (the app starting) comes forward from the back; other pages still turn. One chain for all of them,
@@ -235,8 +315,9 @@ private struct FeatherItem: ViewModifier {
             fade = timing.opacity
         }
         return content
+            .modifier(FeatherPositionRecorder(row: row, column: column, origin: origin, isShown: feather.state == .shown))
             .modifier(FeatherTurn(angle: angle, hingeX: hingeX, foldX: foldX))
-            .modifier(FeatherScatter(out: out, screen: screen, slidesIn: comesForward && visibleRow == 0))
+            .modifier(FeatherZoomLayer(isEnabled: style == .zoom, out: out, screen: screen, slidesIn: comesForward && visibleRow == 0))
             .animation(isOffScreen ? nil : motion, value: feather.state)
             .opacity(feather.state == .shown ? 1 : 0)
             .animation(isOffScreen ? nil : fade, value: feather.state)
@@ -250,6 +331,47 @@ private struct FeatherItem: ViewModifier {
         case 0: 0
         case 1: 0.25 + Double(column) * 0.05
         default: 0.35 + Double((row - 2) * 2 + column) * 0.05
+        }
+    }
+}
+
+private struct FeatherPositionRecorder: ViewModifier {
+    let row: Int
+    let column: Int
+    let origin: FeatherRowOrigin?
+    let isShown: Bool
+
+    private nonisolated struct RowSpan: Equatable, Sendable {
+        let minY: CGFloat
+        let maxY: CGFloat
+    }
+
+    func body(content: Content) -> some View {
+        if let origin, origin.tracksPositions, column == 0 {
+            content.onGeometryChange(for: RowSpan.self) { proxy in
+                let rect = proxy.frame(in: .named(Feather.scrollSpace))
+                return RowSpan(minY: rect.minY.rounded(), maxY: rect.maxY.rounded())
+            } action: { _, span in
+                guard isShown else { return }
+                origin.record(row: row, minY: span.minY, maxY: span.maxY)
+            }
+        } else {
+            content
+        }
+    }
+}
+
+private struct FeatherZoomLayer: ViewModifier {
+    let isEnabled: Bool
+    let out: CGFloat
+    let screen: CGSize
+    let slidesIn: Bool
+
+    func body(content: Content) -> some View {
+        if isEnabled {
+            content.modifier(FeatherScatter(out: out, screen: screen, slidesIn: slidesIn))
+        } else {
+            content
         }
     }
 }

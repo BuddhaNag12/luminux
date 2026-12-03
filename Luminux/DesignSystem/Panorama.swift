@@ -336,12 +336,11 @@ struct PanoramaSection<Content: View>: View {
                 .metroFeather(row: 1)
                 .accessibilityAddTraits(.isHeader)
 
-            ScrollView(.vertical) {
+            FeatherScrollView {
                 content
                     .padding(.leading, MetroMetrics.margin)
                     .padding(.bottom, 24)
             }
-            .scrollIndicators(.hidden)
         }
     }
 }
