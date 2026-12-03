@@ -96,9 +96,24 @@ struct JournalView: View {
     @Environment(Journal.self) private var journal
     @Environment(\.metro) private var metro
 
+    private enum Row: Identifiable {
+        case year(Int)
+        case entry(JournalEntry)
+
+        var id: String {
+            switch self {
+            case .year(let year): "year-\(year)"
+            case .entry(let entry): entry.id
+            }
+        }
+    }
+
     var body: some View {
         let years = Dictionary(grouping: journal.entries) { Calendar.current.component(.year, from: $0.start) }
-        ScrollView {
+        let rows: [Row] = years.keys.sorted(by: >).flatMap { year in
+            [.year(year)] + (years[year] ?? []).map(Row.entry)
+        }
+        FeatherScrollView {
             LazyVStack(alignment: .leading, spacing: 28) {
                 VStack(alignment: .leading, spacing: 0) {
                     Text("LUMINUX").font(.metroOverline).tracking(1.5).dynamicTypeSize(...DynamicTypeSize.xxxLarge)
@@ -112,15 +127,17 @@ struct JournalView: View {
                     JournalPlaceholder().metroFeather(row: 1)
                 }
 
-                ForEach(Array(years.keys.sorted(by: >).enumerated()), id: \.element) { yearIndex, year in
-                    Text(String(year))
-                        .font(.metro(20, .semilight))
-                        .foregroundStyle(metro.accentColor)
-                        .accessibilityAddTraits(.isHeader)
-                        .metroFeather(row: 1 + yearIndex * 3)
-                    ForEach(Array((years[year] ?? []).enumerated()), id: \.element.id) { index, entry in
+                ForEach(Array(rows.enumerated()), id: \.element.id) { index, item in
+                    switch item {
+                    case .year(let year):
+                        Text(String(year))
+                            .font(.metro(20, .semilight))
+                            .foregroundStyle(metro.accentColor)
+                            .accessibilityAddTraits(.isHeader)
+                            .metroFeather(row: 1 + index, hingeX: MetroMetrics.margin + 12)
+                    case .entry(let entry):
                         JournalEntryTile(entry: entry)
-                            .metroFeather(row: 2 + yearIndex * 3 + index)
+                            .metroFeather(row: 1 + index, hingeX: MetroMetrics.margin + 12)
                     }
                 }
             }
@@ -128,7 +145,6 @@ struct JournalView: View {
             .padding(.top, 16)
             .padding(.bottom, 40)
         }
-        .scrollIndicators(.hidden)
         .foregroundStyle(metro.foreground)
         .background(metro.background)
     }

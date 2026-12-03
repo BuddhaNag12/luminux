@@ -22,13 +22,12 @@ enum TileSourceOption: String, AppEnum {
 
 /// How the tile changes its photos, after the live tiles on the hub and Windows Phone's Photos tile.
 enum TileStyle: String, AppEnum {
-    case shuffle, mosaic, flip, peek
+    case shuffle, mosaic, peek
 
     static let typeDisplayRepresentation: TypeDisplayRepresentation = "Style"
     static let caseDisplayRepresentations: [TileStyle: DisplayRepresentation] = [
         .shuffle: "Shuffle",
         .mosaic: "Mosaic",
-        .flip: "Flip",
         .peek: "Peek",
     ]
 }
@@ -133,18 +132,51 @@ struct TileConfigurationIntent: WidgetConfigurationIntent {
     }
 }
 
-/// How a StandBy photo changes, picked at random each time like the hub's live tiles.
-enum TileEffect: CaseIterable { case flip, slide, zoom }
+/// What a slot shows: a photo, or now and then today's date on the accent, like the date tile on the hub.
+enum TilePiece: Hashable {
+    case photo(URL), date
+
+    var url: URL? {
+        if case .photo(let url) = self { url } else { nil }
+    }
+}
+
+/// How the changed slot of an entry changes: it slides, like the hub's slide. The hub's flip and zoom aren't here:
+/// WidgetKit flattens 3D flips and drops zoom scale, while slides and the peek move cleanly via `.offset`.
+struct TileChange: Hashable {
+    /// The side the new piece slides in from; the old one leaves by the opposite side.
+    var side = TileShuffle.Side.bottom
+}
+
+/// What the tile shows at one entry.
+struct TileFrame: Hashable {
+    /// What each slot shows, in slot order.
+    var pieces: [TilePiece]
+    /// The one piece the small Home Screen tile shows: the slot that changed last.
+    var shown: TilePiece?
+    var change = TileChange()
+}
+
+/// One slot at an entry: what it shows, how many times it has changed, and what it showed before its last change.
+struct SlotState: Hashable {
+    var piece: TilePiece
+    var changes = 0
+    var leaving: TilePiece?
+    /// How its last change went, which is also where the leaving piece went.
+    var changedBy = TileChange()
+}
 
 struct TileEntry: TimelineEntry {
     var date: Date
-    /// What each photo slot shows, in slot order.
-    let imageURLs: [URL]
-    /// The side the changed photo slides in from.
-    var side: TileShuffle.Side = .bottom
-    var generations: [Int] = []
-    /// The slot that just changed; the small Home Screen tile shows only that one.
-    var changed: Int?
+    var frame: TileFrame
+    /// Each slot now and at the next entry. WidgetKit only animated views that are there in every entry (the peek
+    /// worked; photos added and removed by identity just swapped), so each slot draws three fixed layers that take
+    /// turns: the current piece, the one that just left at its end state, and the next one waiting at its start state.
+    var slots: [SlotState] = []
+    var nextSlots: [SlotState] = []
+    /// The small Home Screen tile's one piece, now and at the next entry.
+    var shown: SlotState?
+    var nextShown: SlotState?
     let accentHex: UInt32
     let title: String
     let isPro: Bool
@@ -158,22 +190,24 @@ struct TileEntry: TimelineEntry {
     var style: TileStyle = .shuffle
     /// A peek step: the photos slide up to show what the tile is.
     var isPeeking = false
-    /// How this entry's changed photo comes in (StandBy).
-    var effect = TileEffect.slide
-    /// How the next entry's photo will come in. A leaving photo keeps the transition it was last drawn with, so the
-    /// way out has to be known an entry ahead to match the way in.
-    var exitEffect = TileEffect.slide
-    var exitSide = TileShuffle.Side.bottom
+
+    var imageURLs: [URL] { frame.pieces.compactMap(\.url) }
 }
 
 struct TileProvider: AppIntentTimelineProvider {
     func placeholder(in context: Context) -> TileEntry {
-        TileEntry(date: .now, imageURLs: [], accentHex: LiveTileStore.accentHex, title: "photos", isPro: true)
+        TileEntry(date: .now, frame: TileFrame(pieces: []), accentHex: LiveTileStore.accentHex, title: "photos", isPro: true)
     }
 
     func snapshot(for configuration: TileConfigurationIntent, in context: Context) async -> TileEntry {
         entry(for: configuration, at: .now, order: Array(configuration.imageURLs.prefix(Self.slots(for: context.family, style: configuration.style))))
     }
+
+    /// The slot under the tile's name, where a date would collide with it.
+    static func titleSlot(for family: WidgetFamily) -> Int { family == .systemMedium ? 0 : 2 }
+
+    /// Entries between dates, about once a minute.
+    static let dateInterval = 12
 
     /// How many photos each size shows. The small tile keeps three for its StandBy face, which WidgetKit doesn't tell
     /// the timeline about; on the Home Screen it shows whichever changed last.
@@ -206,29 +240,52 @@ struct TileProvider: AppIntentTimelineProvider {
         guard urls.count > 1 else {
             return Timeline(entries: [entry(for: configuration, at: .now, order: urls)], policy: .after(.now.addingTimeInterval(3600)))
         }
-        let isPeek = configuration.style == .peek
+        let family = context.family
+        let style = configuration.style
+        let isPeek = style == .peek
         // A peek after every third change: three quarters of the entries change a photo.
         let count = isPeek ? Self.entriesPerTimeline * 3 / 4 : Self.entriesPerTimeline
-        let steps = TileShuffle.steps(pool: urls, slots: Self.slots(for: context.family, style: configuration.style), count: count)
-        let effects = steps.map { _ in TileEffect.allCases.randomElement()! }
-        var entries = steps.indices.map { index in
-            let step = steps[index]
-            var entry = entry(for: configuration, at: .now, order: step.slots)
-            entry.side = step.side
-            entry.generations = step.generations
-            entry.changed = step.changed
-            entry.effect = effects[index]
-            if index + 1 < steps.count {
-                entry.exitEffect = effects[index + 1]
-                entry.exitSide = steps[index + 1].side
+        let steps = TileShuffle.steps(pool: urls, slots: Self.slots(for: family, style: style), count: count)
+        let changed = steps.map(\.changed)
+        var slots = steps.map { $0.slots.map(TilePiece.photo) }
+        var shown = steps.map { [TilePiece.photo($0.slots[$0.changed ?? 0])] }
+        // The date now and then on the Home Screen, not in a mosaic's small cells. The small tile's StandBy face has
+        // its own date tile, so there only the one-piece Home Screen face gets it.
+        if style != .mosaic && !family.isAccessory {
+            if family == .systemSmall {
+                shown = TileShuffle.withDates(shown, changed: changed.map { $0.map { _ in 0 } }, every: Self.dateInterval, avoiding: nil, date: .date)
+            } else {
+                slots = TileShuffle.withDates(slots, changed: changed, every: Self.dateInterval, avoiding: Self.titleSlot(for: family), date: .date)
             }
+        }
+        var entries = steps.indices.map { index in
+            var entry = entry(for: configuration, at: .now, order: [])
+            entry.frame = TileFrame(
+                pieces: slots[index],
+                shown: shown[index][0],
+                change: TileChange(side: steps[index].side)
+            )
             return entry
         }
         if isPeek { entries = TileShuffle.withPeeks(entries, every: 3) { $0.isPeeking = true } }
+        let frames = entries.map(\.frame)
+        let slotTracks = (frames.first?.pieces.indices ?? 0..<0).map { slot in Self.track(frames.map { $0.pieces[slot] }, frames: frames) }
+        let shownTrack = Self.track(frames.map { $0.shown ?? $0.pieces[0] }, frames: frames)
         for index in entries.indices {
             entries[index].date = .now.addingTimeInterval(Double(index) * Self.shuffleInterval)
+            entries[index].slots = slotTracks.map { $0[index] }
+            entries[index].nextSlots = slotTracks.compactMap { $0[safe: index + 1] }
+            entries[index].shown = shownTrack[index]
+            entries[index].nextShown = shownTrack[safe: index + 1]
         }
         return Timeline(entries: entries, policy: .atEnd)
+    }
+
+    /// One slot through the timeline.
+    private static func track(_ pieces: [TilePiece], frames: [TileFrame]) -> [SlotState] {
+        zip(pieces, TileShuffle.history(pieces)).map { piece, history in
+            SlotState(piece: piece, changes: history.changes, leaving: history.before, changedBy: history.changedAt.map { frames[$0].change } ?? TileChange())
+        }
     }
 
     static let shuffleInterval: TimeInterval = 5
@@ -238,7 +295,7 @@ struct TileProvider: AppIntentTimelineProvider {
     private func entry(for configuration: TileConfigurationIntent, at date: Date, order: [URL]) -> TileEntry {
         TileEntry(
             date: date,
-            imageURLs: order,
+            frame: TileFrame(pieces: order.map(TilePiece.photo), shown: order.first.map(TilePiece.photo)),
             accentHex: LiveTileStore.accentHex,
             title: configuration.tileTitle,
             isPro: LiveTileStore.unlocksWideTiles,
@@ -319,7 +376,7 @@ struct TileView: View {
             Label(entry.title, systemImage: "photo.on.rectangle")
         case .accessoryCircular:
             if showsPhotos {
-                photo(0).clipShape(Circle())
+                slot(0).clipShape(Circle())
             } else {
                 ZStack {
                     AccessoryWidgetBackground()
@@ -329,7 +386,7 @@ struct TileView: View {
         default:
             HStack(spacing: 8) {
                 if showsPhotos {
-                    photo(0)
+                    slot(0)
                         .frame(width: 50, height: 50)
                         .clipShape(RoundedRectangle(cornerRadius: 6))
                 }
@@ -411,25 +468,13 @@ struct TileView: View {
     private var standBy: some View {
         Grid(horizontalSpacing: Self.gutter * 2, verticalSpacing: Self.gutter * 2) {
             GridRow {
-                photo(0)
+                slot(0)
                 // Bottom-aligned, clear of the rounded corner StandBy and the Home Screen cut into this tile.
-                VStack(alignment: .leading, spacing: 0) {
-                    Spacer(minLength: 0)
-                    Text(entry.date.formatted(.dateTime.day()))
-                        .font(.custom("Selawik-Light", size: 44))
-                    Text(entry.date.formatted(.dateTime.weekday(.wide).month(.abbreviated)).lowercased())
-                        .font(.custom("Selawik-Semilight", size: 13))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.7)
-                }
-                .foregroundStyle(onAccent)
-                .padding(8)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                .background(Color(hex: entry.accentHex))
+                dateFace(size: 44, atBottom: true)
             }
             GridRow {
-                photo(1)
-                photo(2)
+                slot(1)
+                slot(2)
             }
         }
     }
@@ -452,7 +497,7 @@ struct TileView: View {
             }
             Text(entry.title)
                 .font(.custom("Selawik-Semilight", size: 15))
-                .foregroundStyle(showsPhotos ? .white : onAccent)
+                .foregroundStyle(showsPhotos && !isShowingDate ? .white : onAccent)
                 .widgetAccentable()
                 .padding(12)
         }
@@ -482,7 +527,7 @@ struct TileView: View {
                 ForEach(0..<mosaic.rows, id: \.self) { row in
                     GridRow {
                         ForEach(0..<mosaic.columns, id: \.self) { column in
-                            photo(row * mosaic.columns + column)
+                            slot(row * mosaic.columns + column)
                         }
                     }
                 }
@@ -490,119 +535,161 @@ struct TileView: View {
         } else {
             switch family {
             case .systemSmall:
-                // The newest photo always lands on top as it slides in.
-                photo(entry.changed ?? 0, layer: entry.generations.reduce(0, +))
+                shownSlot
             case .systemMedium:
                 HStack(spacing: Self.gutter) {
-                    photo(0)
+                    slot(0)
                     VStack(spacing: Self.gutter) {
-                        photo(1)
-                        photo(2)
+                        slot(1)
+                        slot(2)
                     }
                 }
             default:
                 Grid(horizontalSpacing: Self.gutter, verticalSpacing: Self.gutter) {
                     GridRow {
-                        photo(0)
-                        photo(1)
+                        slot(0)
+                        slot(1)
                     }
                     GridRow {
-                        photo(2)
-                        photo(3)
+                        slot(2)
+                        slot(3)
                     }
                 }
             }
         }
     }
 
-    /// The changed photo slides in over the old one from the entry's side; the old one sinks back and fades. The
-    /// old photo's way out doesn't depend on a side, so it can't disagree with the new one's.
-    private func photo(_ slot: Int, layer: Int? = nil) -> some View {
-        let images = entry.imageURLs
-        let url = images[safe: slot] ?? images[0]
-        return Color.clear
-            .overlay {
-                if let image = UIImage(contentsOfFile: url.path) {
-                    Image(uiImage: image).resizable()
-                        // Without a mode, a tinted or clear Home Screen draws photos as flat white shapes; tinted
-                        // like everything else there, they sit with the rest of the Home Screen.
-                        .widgetAccentedRenderingMode(renderingMode == .accented ? .accentedDesaturated : .fullColor)
-                        .scaledToFill()
-                        .id(url)
-                        .zIndex(Double(layer ?? entry.generations[safe: slot] ?? 0))
-                        .transition(transition)
-                }
-            }
-            .animation(.smooth(duration: 0.7), value: url)
-            .clipped()
+    /// The small Home Screen tile is showing the date rather than a photo.
+    private var isShowingDate: Bool { family == .systemSmall && !isStandBy && entry.frame.shown == .date }
+
+    private func slot(_ index: Int) -> some View {
+        layers(entry.slots[safe: index] ?? SlotState(piece: entry.frame.pieces[safe: index] ?? entry.frame.pieces[0]), next: entry.nextSlots[safe: index])
     }
 
-    private var transition: AnyTransition {
-        if isStandBy {
-            return .asymmetric(insertion: Self.hubInsertion(entry.effect, from: entry.side), removal: Self.hubRemoval(entry.exitEffect, toward: entry.exitSide.opposite))
+    /// The small Home Screen tile: one piece, the slot that changed last.
+    private var shownSlot: some View {
+        layers(entry.shown ?? SlotState(piece: entry.frame.shown ?? entry.frame.pieces[0]), next: entry.nextShown)
+    }
+
+    /// A slot as the hub's live tiles change, in three fixed layers that take turns by how many times the slot has
+    /// changed: the current piece, the next one waiting unseen at its start state, and the last one at its end state.
+    /// Moving to the next entry then only animates values on views that stay.
+    private func layers(_ state: SlotState, next: SlotState?) -> some View {
+        let incoming = next.flatMap { $0.changes == state.changes + 1 ? $0 : nil }
+        func layer(_ index: Int) -> (piece: TilePiece?, phase: LayerPhase) {
+            switch (index - state.changes % 3 + 3) % 3 {
+            case 0: (state.piece, .shown(state.changedBy))
+            case 1: (incoming?.piece, .waiting(incoming?.changedBy ?? state.changedBy))
+            default: (state.leaving, .gone(state.changedBy))
+            }
         }
-        guard entry.style == .flip else {
-            return .asymmetric(insertion: .move(edge: entry.side.edge), removal: .scale(scale: 0.9).combined(with: .opacity))
+        return GeometryReader { geo in
+            ZStack {
+                layerView(layer(0), size: geo.size)
+                layerView(layer(1), size: geo.size)
+                layerView(layer(2), size: geo.size)
+            }
         }
-        // The hub's flip: the old photo turns away edge-on, then the new one turns in from the other side.
-        return .asymmetric(
-            insertion: .modifier(active: FlipFace(angle: -90), identity: FlipFace(angle: 0)).animation(.easeOut(duration: 0.3).delay(0.25)),
-            removal: .modifier(active: FlipFace(angle: 90), identity: FlipFace(angle: 0)).animation(.easeIn(duration: 0.25))
-        )
+        .clipped()
+    }
+
+    private func layerView(_ layer: (piece: TilePiece?, phase: LayerPhase), size: CGSize) -> some View {
+        ZStack {
+            if let content = layer.piece { piece(content, size: size) }
+        }
+        .frame(width: size.width, height: size.height)
+        .modifier(LayerMotion(phase: layer.phase, size: size))
+        .zIndex(layer.phase.depth)
+    }
+
+    @ViewBuilder
+    private func piece(_ piece: TilePiece, size: CGSize) -> some View {
+        switch piece {
+        case .photo(let url):
+            Color.clear
+                .overlay {
+                    if let image = UIImage(contentsOfFile: url.path) {
+                        Image(uiImage: image).resizable()
+                            // Without a mode, a tinted or clear Home Screen draws photos as flat white shapes; tinted
+                            // like everything else there, they sit with the rest of the Home Screen.
+                            .widgetAccentedRenderingMode(renderingMode == .accented ? .accentedDesaturated : .fullColor)
+                            .scaledToFill()
+                    }
+                }
+                .frame(width: size.width, height: size.height)
+                .clipped()
+        case .date:
+            // At the top, clear of the tile's name in the bottom corner.
+            dateFace(size: min(44, size.height * 0.42), atBottom: false)
+                .frame(width: size.width, height: size.height)
+        }
+    }
+
+    /// Today's date on the accent, like the hub's date tile.
+    private func dateFace(size: CGFloat, atBottom: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if atBottom { Spacer(minLength: 0) }
+            Text(entry.date.formatted(.dateTime.day()))
+                .font(.custom("Selawik-Light", size: size))
+            Text(entry.date.formatted(.dateTime.weekday(.wide).month(.abbreviated)).lowercased())
+                .font(.custom("Selawik-Semilight", size: 13))
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+            if !atBottom { Spacer(minLength: 0) }
+        }
+        .foregroundStyle(onAccent)
+        .padding(atBottom ? 8 : 12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .background(Color(hex: entry.accentHex))
     }
 }
 
-extension TileView {
+/// Where a piece is in a change: waiting to come in, showing, or gone.
+private enum LayerPhase: Hashable {
+    case waiting(TileChange), shown(TileChange), gone(TileChange)
+
+    var isWaiting: Bool {
+        if case .waiting = self { true } else { false }
+    }
+
+    var depth: Double {
+        switch self {
+        case .waiting: 0
+        case .shown: 1
+        case .gone: 2
+        }
+    }
+}
+
+/// The hub's slide as plain `.offset` values for WidgetKit to animate: the new piece pushes the old one out the other side.
+private struct LayerMotion: ViewModifier {
+    let phase: LayerPhase
+    let size: CGSize
+
     /// The hub's slide: comes in fast and settles slowly.
     private static let slide = Animation.timingCurve(0.2, 0.8, 0.1, 1, duration: 0.85)
 
-    /// The hub's live tile changes (LiveTile in the app), as transitions. Flip: the old photo turns away, then the
-    /// new one turns in. Slide: the new photo pushes the old one out the other side. Zoom: the old photo grows toward
-    /// you and fades as the new one fades in.
-    static func hubInsertion(_ effect: TileEffect, from side: TileShuffle.Side) -> AnyTransition {
-        switch effect {
-        case .flip: .modifier(active: FlipFace(angle: -90), identity: FlipFace(angle: 0)).animation(.easeOut(duration: 0.24).delay(0.18))
-        case .slide: .move(edge: side.edge).animation(slide)
-        case .zoom: .opacity.animation(.easeIn(duration: 0.36).delay(0.54))
-        }
-    }
-
-    static func hubRemoval(_ effect: TileEffect, toward side: TileShuffle.Side) -> AnyTransition {
-        switch effect {
-        case .flip: .modifier(active: FlipFace(angle: 90), identity: FlipFace(angle: 0)).animation(.easeIn(duration: 0.18))
-        case .slide: .move(edge: side.edge).animation(slide)
-        case .zoom: .scale(scale: 1.3).combined(with: .opacity).animation(.easeIn(duration: 0.9))
-        }
-    }
-}
-
-/// One face of a flipping tile, turned about its horizontal middle.
-private struct FlipFace: ViewModifier {
-    let angle: Double
-
     func body(content: Content) -> some View {
         content
-            .rotation3DEffect(.degrees(angle), axis: (x: 1, y: 0, z: 0), perspective: 0.6)
-            .opacity(abs(angle) < 90 ? 1 : 0)
+            .offset(offset)
+            // Nothing while a piece waits unseen, so it doesn't cross the tile on its way to the start.
+            .animation(phase.isWaiting ? nil : Self.slide, value: phase)
     }
-}
 
-extension TileShuffle.Side {
-    var opposite: Self {
-        switch self {
-        case .top: .bottom
-        case .bottom: .top
-        case .leading: .trailing
-        case .trailing: .leading
+    private var offset: CGSize {
+        switch phase {
+        case .waiting(let change): shift(change.side, by: 1)
+        case .gone(let change): shift(change.side, by: -1)
+        case .shown: .zero
         }
     }
 
-    var edge: Edge {
-        switch self {
-        case .top: .top
-        case .bottom: .bottom
-        case .leading: .leading
-        case .trailing: .trailing
+    private func shift(_ side: TileShuffle.Side, by amount: CGFloat) -> CGSize {
+        switch side {
+        case .top: CGSize(width: 0, height: -size.height * amount)
+        case .bottom: CGSize(width: 0, height: size.height * amount)
+        case .leading: CGSize(width: -size.width * amount, height: 0)
+        case .trailing: CGSize(width: size.width * amount, height: 0)
         }
     }
 }

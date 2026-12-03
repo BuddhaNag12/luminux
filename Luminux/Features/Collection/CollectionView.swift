@@ -128,18 +128,21 @@ struct AlbumsGrid: View {
     @Environment(\.displayScale) private var displayScale
     @Environment(\.horizontalSizeClass) private var sizeClass
 
+    private var columnCount: Int { sizeClass == .regular ? 4 : 2 }
+
     /// Four across iPhone Duo's open screen, so the fold runs between albums.
     private var columns: [GridItem] {
-        Array(repeating: GridItem(.flexible(), spacing: 12), count: sizeClass == .regular ? 4 : 2)
+        Array(repeating: GridItem(.flexible(), spacing: 12), count: columnCount)
     }
 
     var body: some View {
-        ScrollView {
+        FeatherScrollView {
             if library.albums.isEmpty && library.isLoaded {
                 Text("No albums yet. Use \"new album\" below to make one.")
                     .font(.metroBody)
                     .foregroundStyle(metro.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .metroFeather(row: 0)
             }
             LazyVGrid(columns: columns, alignment: .leading, spacing: 16) {
                 ForEach(Array(library.albums.enumerated()), id: \.element.id) { index, album in
@@ -169,12 +172,11 @@ struct AlbumsGrid: View {
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel(album.spokenLabel)
                     .accessibilityAddTraits(.isButton)
-                    .metroFeather(row: index / 2, column: index % 2)
+                    .metroFeather(row: index / columnCount, column: index % columnCount)
                 }
             }
             .padding(.bottom, 24)
         }
-        .scrollIndicators(.hidden)
         .padding(.horizontal, MetroMetrics.margin)
     }
 }

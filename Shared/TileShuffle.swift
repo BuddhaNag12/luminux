@@ -44,6 +44,45 @@ nonisolated enum TileShuffle {
         return steps
     }
 
+    /// Puts `date` in place of a photo now and then: in the slot that has just changed (never `avoiding`), `interval`
+    /// steps after the last one left, and keeps it there until that slot changes again.
+    static func withDates<Piece>(_ steps: [[Piece]], changed: [Int?], every interval: Int, avoiding: Int?, date: Piece) -> [[Piece]] {
+        var result = steps
+        var dateSlot: Int?
+        var wait = interval
+        for index in steps.indices.dropFirst() {
+            if let slot = dateSlot, changed[index] == slot {
+                dateSlot = nil
+                wait = interval
+            }
+            wait -= 1
+            if dateSlot == nil, wait <= 0, let slot = changed[index], slot != avoiding { dateSlot = slot }
+            if let dateSlot { result[index][dateSlot] = date }
+        }
+        return result
+    }
+
+    struct History<Piece>: Equatable where Piece: Equatable {
+        var changes = 0
+        /// What showed before the last change.
+        var before: Piece?
+        /// The step of the last change.
+        var changedAt: Int?
+    }
+
+    /// For one slot over time: how many times it has changed by each step, and what it showed before.
+    static func history<Piece: Equatable>(_ pieces: [Piece]) -> [History<Piece>] {
+        var result: [History<Piece>] = []
+        for (index, piece) in pieces.enumerated() {
+            guard index > 0, pieces[index - 1] != piece else {
+                result.append(result.last ?? History())
+                continue
+            }
+            result.append(History(changes: result[index - 1].changes + 1, before: pieces[index - 1], changedAt: index))
+        }
+        return result
+    }
+
     /// Repeats every `interval`th item with `peek` applied after it, so a tile holds still for a step to show
     /// something else.
     static func withPeeks<Item>(_ items: [Item], every interval: Int, _ peek: (inout Item) -> Void) -> [Item] {

@@ -37,6 +37,9 @@ struct Panorama<Background: View, Content: View>: View {
     @State private var scrollOffset: CGFloat = 0
     @State private var scrollRange: CGFloat = 0
     @State private var position = ScrollPosition(idType: Int.self)
+    @State private var scrollPhase: ScrollPhase = .idle
+    @State private var panelCount = 0
+    @State private var lastReportedPanel: Int?
     @State private var panelWidth: CGFloat = 0
     @State private var titleWidth: CGFloat = 0
     /// What the app bar and home indicator cover, measured before the panels extend under them.
@@ -51,25 +54,30 @@ struct Panorama<Background: View, Content: View>: View {
     @Environment(\.featherFromBack) private var featherFromBack
     @Environment(\.metro) private var metro
 
-    private var leadingWidth: CGFloat { CGFloat(startPanel) * panelWidth }
+    private var leadingClones: Int { panelCount > 1 ? 1 : 0 }
+    private var leadingWidth: CGFloat { CGFloat(startPanel + leadingClones) * panelWidth }
     /// Measured from the start panel, so it's negative in the panels to its left.
     private var offset: CGFloat { scrollOffset - leadingWidth }
-    private var maxOffset: CGFloat { scrollRange - leadingWidth }
-    private var parallaxOffset: CGFloat { reduceMotion ? 0 : offset }
-    private var scrolledPanel: Int? { position.viewID(type: Int.self) }
-    private var isOnLeadingPanel: Bool { (scrolledPanel ?? startPanel) < startPanel }
+    private var realMaxOffset: CGFloat { CGFloat(max(panelCount - 1 - startPanel, 0)) * panelWidth }
+    private var scrolledSlot: Int? { position.viewID(type: Int.self) }
+    private var currentRealPanel: Int {
+        guard let scrolledSlot else { return startPanel }
+        return Self.realPanel(for: scrolledSlot, count: panelCount)
+    }
+    private var isOnLeadingPanel: Bool { currentRealPanel < startPanel }
+
+    private var parallax: (titleOffset: CGFloat, leadingProgress: CGFloat, backgroundOffset: CGFloat) {
+        Self.wrappedParallax(offset: offset, panelCount: panelCount, startPanel: startPanel, panelWidth: panelWidth)
+    }
 
     /// How far into the panels left of the start: 0 on the start panel, 1 on the first leading panel.
-    private var leadingProgress: CGFloat {
-        guard leadingWidth > 0 else { return 0 }
-        return min(max(-offset / leadingWidth, 0), 1)
-    }
+    private var leadingProgress: CGFloat { parallax.leadingProgress }
 
     /// The title slides off the left edge a little more on every panel ("photos", "otos", "tos"), so it keeps moving
     /// to the last panel instead of stopping early.
     private var titleShift: CGFloat {
-        guard maxOffset > 0 else { return 0 }
-        let progress = min(max(parallaxOffset / maxOffset, 0), 1)
+        guard !reduceMotion, realMaxOffset > 0 else { return 0 }
+        let progress = min(max(parallax.titleOffset / realMaxOffset, 0), 1)
         return progress * (MetroMetrics.margin + 4 + titleWidth * MetroMotion.titleTravel)
     }
 
@@ -96,18 +104,25 @@ struct Panorama<Background: View, Content: View>: View {
                     .metroFeather(row: 0)
 
                 Group(subviews: content) { panels in
+                    let count = panels.count
+                    let wraps = count > 1
+                    let lead = wraps ? 1 : 0
+                    let trail = wraps ? min(2, count) : 0
+                    let totalSlots = lead + count + trail
+
                     ScrollView(.horizontal) {
                         LazyHStack(alignment: .top, spacing: 0) {
-                            ForEach(panels.indices, id: \.self) { index in
-                                panels[index]
+                            ForEach(0..<totalSlots, id: \.self) { slot in
+                                let realIndex = Self.realPanel(for: slot, count: count)
+                                panels[realIndex]
                                     // Panels to the left of the one on screen don't feather: they hinge on the screen
                                     // edge, so their tiles would swing into view.
                                     .transformEnvironment(\.feather) { context in
-                                        if index < (scrolledPanel ?? startPanel) { context = FeatherContext() }
+                                        if slot < (scrolledSlot ?? (startPanel + lead)) { context = FeatherContext() }
                                     }
                                     .contentMargins(.bottom, bottomInset, for: .scrollContent)
                                     .frame(width: panelWidth, alignment: .topLeading)
-                                    .id(index)
+                                    .id(slot)
                             }
                         }
                         .scrollTargetLayout()
@@ -116,10 +131,14 @@ struct Panorama<Background: View, Content: View>: View {
                     // An initial id in the scroll position is ignored at first layout here, so the start panel is set
                     // as a fraction of the scroll range, which is known from the panel count.
                     .defaultScrollAnchor(
-                        startAnchor(panels: panels.count, panelWidth: panelWidth, screenWidth: geo.size.width),
+                        startAnchor(slots: totalSlots, startSlot: startPanel + lead, panelWidth: panelWidth, screenWidth: geo.size.width),
                         for: .initialOffset
                     )
                     .scrollPosition($position, anchor: .leading)
+                    .onScrollPhaseChange { _, phase in
+                        scrollPhase = phase
+                        if phase == .idle { snapIfAtClone(count: count) }
+                    }
                     .scrollIndicators(.hidden)
                     .onScrollGeometryChange(for: CGFloat.self) { geometry in
                         geometry.contentOffset.x + geometry.contentInsets.leading
@@ -150,6 +169,9 @@ struct Panorama<Background: View, Content: View>: View {
                             }
                             .compositingGroup()
                     }
+                    .onChange(of: count, initial: true) { _, newCount in
+                        panelCount = newCount
+                    }
                 }
                 // Panels run under the app bar; their content can still scroll clear of it.
                 .ignoresSafeArea(.container, edges: .bottom)
@@ -159,15 +181,23 @@ struct Panorama<Background: View, Content: View>: View {
             .onChange(of: panelWidth, initial: true) { old, width in
                 self.panelWidth = width
                 // Opening or closing iPhone Duo resizes the panels; stay on the one that was showing.
-                if old > 0, old != width { position.scrollTo(id: scrolledPanel ?? startPanel, anchor: .leading) }
+                if old > 0, old != width { position.scrollTo(id: scrolledSlot ?? (startPanel + leadingClones), anchor: .leading) }
             }
         }
-        .onChange(of: scrolledPanel) { _, panel in
-            if let panel { onPanelChange?(panel) }
+        .onChange(of: scrolledSlot) { _, slot in
+            guard let slot, panelCount > 0 else { return }
+            let real = Self.realPanel(for: slot, count: panelCount)
+            if real != lastReportedPanel {
+                lastReportedPanel = real
+                onPanelChange?(real)
+            }
+            if scrollPhase == .idle { snapIfAtClone(count: panelCount) }
         }
         .onChange(of: startPanel) { old, new in
             // A panel added or removed on the left shifts every index; stay on the same panel.
-            position.scrollTo(id: max((scrolledPanel ?? old) + new - old, 0), anchor: .leading)
+            let real = scrolledSlot.map { Self.realPanel(for: $0, count: panelCount) } ?? old
+            let target = max(real + new - old, 0) + leadingClones
+            position.scrollTo(id: target, anchor: .leading)
         }
         .foregroundStyle(metro.foreground)
         .background {
@@ -180,6 +210,53 @@ struct Panorama<Background: View, Content: View>: View {
             .ignoresSafeArea()
         }
         .background(metro.background)
+    }
+
+    static func realPanel(for slot: Int, count: Int) -> Int {
+        guard count > 1 else { return 0 }
+        return ((slot - 1) % count + count) % count
+    }
+
+    static func wrappedParallax(
+        offset: CGFloat,
+        panelCount: Int,
+        startPanel: Int,
+        panelWidth: CGFloat
+    ) -> (titleOffset: CGFloat, leadingProgress: CGFloat, backgroundOffset: CGFloat) {
+        guard panelCount > 1, panelWidth > 0 else { return (0, 0, 0) }
+        let leadingCount = max(startPanel, 0)
+        let leftEdge = -CGFloat(leadingCount) * panelWidth
+        let rightEdge = CGFloat(max(panelCount - 1 - startPanel, 0)) * panelWidth
+
+        if offset < leftEdge {
+            let t = min(max((leftEdge - offset) / panelWidth, 0), 1)
+            return (
+                titleOffset: rightEdge * t,
+                leadingProgress: leadingCount > 0 ? 1 - t : 0,
+                backgroundOffset: leftEdge + (rightEdge - leftEdge) * t
+            )
+        }
+        if offset > rightEdge {
+            let t = min(max((offset - rightEdge) / panelWidth, 0), 1)
+            return (
+                titleOffset: rightEdge * (1 - t),
+                leadingProgress: leadingCount > 0 ? t : 0,
+                backgroundOffset: rightEdge + (leftEdge - rightEdge) * t
+            )
+        }
+        let leadingProgress: CGFloat = leadingCount > 0
+            ? min(max(-offset / (CGFloat(leadingCount) * panelWidth), 0), 1)
+            : 0
+        return (titleOffset: max(offset, 0), leadingProgress: leadingProgress, backgroundOffset: offset)
+    }
+
+    private func snapIfAtClone(count: Int) {
+        guard count > 1, let slot = scrolledSlot else { return }
+        if slot == 0 {
+            position.scrollTo(id: count, anchor: .leading)
+        } else if slot >= count + 1 {
+            position.scrollTo(id: slot - count, anchor: .leading)
+        }
     }
 
     /// Two panels side by side on a wide screen. On iPhone Duo the first ends at the fold, so the fold runs between
@@ -199,10 +276,10 @@ struct Panorama<Background: View, Content: View>: View {
             .accessibilityAddTraits(.isHeader)
     }
 
-    private func startAnchor(panels: Int, panelWidth: CGFloat, screenWidth: CGFloat) -> UnitPoint {
-        let range = CGFloat(panels) * panelWidth - screenWidth
-        guard startPanel > 0, range > 0 else { return .topLeading }
-        return UnitPoint(x: min(CGFloat(startPanel) * panelWidth / range, 1), y: 0)
+    private func startAnchor(slots: Int, startSlot: Int, panelWidth: CGFloat, screenWidth: CGFloat) -> UnitPoint {
+        let range = CGFloat(slots) * panelWidth - screenWidth
+        guard startSlot > 0, range > 0 else { return .topLeading }
+        return UnitPoint(x: min(CGFloat(startSlot) * panelWidth / range, 1), y: 0)
     }
 
     private var isArriving: Bool {
@@ -213,12 +290,13 @@ struct Panorama<Background: View, Content: View>: View {
         // Wide enough to cover the screen through all the panels' parallax (about four until they're measured), plus
         // the panels left of the start.
         let leading = CGFloat(startPanel) * panelWidth * MetroMotion.backgroundParallax
-        let width = size.width + max(maxOffset, panelWidth * 4) * MetroMotion.backgroundParallax + leading
+        let width = size.width + max(realMaxOffset, panelWidth * 4) * MetroMotion.backgroundParallax + leading
+        let bgOffset = reduceMotion ? 0 : parallax.backgroundOffset
         return background
             .frame(width: width, height: size.height)
             .clipped()
             .overlay(metro.background.opacity(metro.theme == .dark ? 0.45 : 0.55))
-            .offset(x: -leading - parallaxOffset * MetroMotion.backgroundParallax)
+            .offset(x: -leading - bgOffset * MetroMotion.backgroundParallax)
             // Opening the app, the photo drifts in from the right more slowly than the title, for depth; grown a
             // little so its left edge stays covered.
             .scaleEffect(isArriving ? 1.2 : 1)
@@ -258,12 +336,11 @@ struct PanoramaSection<Content: View>: View {
                 .metroFeather(row: 1)
                 .accessibilityAddTraits(.isHeader)
 
-            ScrollView(.vertical) {
+            FeatherScrollView {
                 content
                     .padding(.leading, MetroMetrics.margin)
                     .padding(.bottom, 24)
             }
-            .scrollIndicators(.hidden)
         }
     }
 }
