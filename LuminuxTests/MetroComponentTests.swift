@@ -1,4 +1,5 @@
 import CoreGraphics
+import SwiftUI
 import Testing
 @testable import Luminux
 
@@ -65,5 +66,50 @@ struct JumpListTests {
     @Test func undatedSectionsAreLeftOut() {
         let sections = [MonthSection(year: 0, month: 0, range: 0..<2)]
         #expect(JumpListYear.years(from: sections).isEmpty)
+    }
+}
+
+struct WrapAroundTests {
+    @Test func pivotMapsSlotsAndClonesToRealPages() {
+        #expect(Pivot<EmptyView>.slot(for: 0, count: 4) == 1)
+        #expect(Pivot<EmptyView>.slot(for: 3, count: 4) == 4)
+        #expect(Pivot<EmptyView>.realPage(for: 0, count: 4) == 3)
+        #expect(Pivot<EmptyView>.realPage(for: 1, count: 4) == 0)
+        #expect(Pivot<EmptyView>.realPage(for: 4, count: 4) == 3)
+        #expect(Pivot<EmptyView>.realPage(for: 5, count: 4) == 0)
+        #expect(Pivot<EmptyView>.slot(for: 0, count: 1) == 0)
+        #expect(Pivot<EmptyView>.realPage(for: 0, count: 1) == 0)
+    }
+
+    @Test func panoramaMapsSlotsAndClonesToRealPanels() {
+        #expect(Panorama<EmptyView, EmptyView>.realPanel(for: 0, count: 5) == 4)
+        #expect(Panorama<EmptyView, EmptyView>.realPanel(for: 1, count: 5) == 0)
+        #expect(Panorama<EmptyView, EmptyView>.realPanel(for: 5, count: 5) == 4)
+        #expect(Panorama<EmptyView, EmptyView>.realPanel(for: 6, count: 5) == 0)
+        #expect(Panorama<EmptyView, EmptyView>.realPanel(for: 7, count: 5) == 1)
+    }
+
+    @Test func panoramaParallaxMatchesAcrossWrapBoundary() {
+        let width: CGFloat = 350
+        let count = 5
+        let atLast = Panorama<EmptyView, EmptyView>.wrappedParallax(offset: 4 * width, panelCount: count, startPanel: 0, panelWidth: width)
+        let atLeadingClone = Panorama<EmptyView, EmptyView>.wrappedParallax(offset: -width, panelCount: count, startPanel: 0, panelWidth: width)
+        #expect(atLeadingClone.titleOffset == atLast.titleOffset)
+        #expect(atLeadingClone.backgroundOffset == atLast.backgroundOffset)
+
+        let atFirst = Panorama<EmptyView, EmptyView>.wrappedParallax(offset: 0, panelCount: count, startPanel: 0, panelWidth: width)
+        let atTrailingClone = Panorama<EmptyView, EmptyView>.wrappedParallax(offset: 5 * width, panelCount: count, startPanel: 0, panelWidth: width)
+        #expect(atTrailingClone.titleOffset == atFirst.titleOffset)
+        #expect(atTrailingClone.backgroundOffset == atFirst.backgroundOffset)
+    }
+
+    @Test func panoramaLeadingPanelParallaxMatchesAcrossWrapBoundary() {
+        let width: CGFloat = 350
+        let count = 6
+        let atNews = Panorama<EmptyView, EmptyView>.wrappedParallax(offset: -width, panelCount: count, startPanel: 1, panelWidth: width)
+        let atTrailingClone = Panorama<EmptyView, EmptyView>.wrappedParallax(offset: 5 * width, panelCount: count, startPanel: 1, panelWidth: width)
+        #expect(atNews.leadingProgress == 1)
+        #expect(atTrailingClone.leadingProgress == 1)
+        #expect(atTrailingClone.backgroundOffset == atNews.backgroundOffset)
     }
 }

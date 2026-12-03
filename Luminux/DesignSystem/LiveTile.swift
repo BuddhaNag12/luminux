@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// How a live tile changes its picture. `zoom`: the picture grows toward you as if coming out of the tile, then fades
-/// as the next one fades in.
+/// How a live tile changes its picture. `zoom`: the current picture zooms out and dissolves while the next zooms into
+/// place behind it.
 enum LiveTileStyle: CaseIterable { case flip, slide, zoom }
 
 /// Tile content that changes with a flip, a slide or a zoom when the scheduler gives it a turn. Only one tile on
@@ -14,129 +14,203 @@ struct LiveTile<Item: Identifiable, Face: View>: View {
     var style: Style?
     @ViewBuilder var face: (Item) -> Face
 
-    @State private var index = 0
-    /// The picture on its way out during a slide or zoom, drawn alongside the incoming one until the change ends.
-    @State private var leaving: Int?
+    @State private var slotIndices = (0, 1)
+    @State private var activeSlot = 0
+    @State private var leavingSlot: Int?
     /// How far the current slide or zoom has gone, 0 to 1; both pictures follow it, so they always move together.
-    @State private var progress: CGFloat = 1
+    @State private var progress: CGFloat = 0
     /// Where a slide's next picture comes in from: a different side each time, like the widget.
     @State private var slideEdge = Edge.bottom
     @State private var turnStyle = Style.flip
     @State private var flipAngle: Double = 0
+    @State private var isTransitioning = false
     @State private var id = UUID()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var scheduler: LiveTileScheduler { .shared }
 
+    private var activeItemIndex: Int {
+        activeSlot == 0 ? slotIndices.0 : slotIndices.1
+    }
+
     var body: some View {
         ZStack {
-            if items.indices.contains(index) {
-                face(items[index])
-                    .id(items[index].id)
-                    .modifier(TileChange(style: turnStyle, edge: slideEdge, progress: progress, isLeaving: false))
-            }
-            // Drawn explicitly rather than as a removal transition: SwiftUI kept a leaving view's old transition, so
-            // after a flip the picture vanished at once and the tile showed empty behind the incoming one.
-            if let leaving, items.indices.contains(leaving) {
-                face(items[leaving])
-                    .id("leaving")
-                    .modifier(TileChange(style: turnStyle, edge: slideEdge, progress: progress, isLeaving: true))
+            slotView(slot: 0, itemIndex: slotIndices.0)
+                .id(0)
+                .zIndex(leavingSlot == 0 ? 2 : (activeSlot == 0 ? 1 : 0))
+            if items.count > 1 {
+                slotView(slot: 1, itemIndex: slotIndices.1)
+                    .id(1)
+                    .zIndex(leavingSlot == 1 ? 2 : (activeSlot == 1 ? 1 : 0))
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        // The next picture, drawn unseen so it has loaded before its turn; otherwise a slide or flip could bring in an
-        // empty tile, which looked like the tile itself moving away.
-        .background {
-            if items.count > 1 {
-                face(items[(index + 1) % items.count])
-                    .opacity(0)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-            }
-        }
         .clipped()
         .perspectiveRotation(flipAngle, axis: (x: 1, y: 0, z: 0), perspective: 0.5)
         .onAppear { scheduler.register(id, canChange: items.count > 1 && !reduceMotion) }
         .onChange(of: items.count > 1 && !reduceMotion) { _, canChange in scheduler.register(id, canChange: canChange) }
-        .onDisappear { scheduler.unregister(id) }
+        .onDisappear {
+            scheduler.unregister(id)
+            leavingSlot = nil
+            progress = 0
+            flipAngle = 0
+            isTransitioning = false
+        }
         .onChange(of: scheduler.turn) { _, turn in
             if turn?.tile == id { advance() }
         }
+        .onChange(of: items.map(\.id)) { _, _ in
+            guard !items.isEmpty else { return }
+            var instant = Transaction()
+            instant.disablesAnimations = true
+            withTransaction(instant) {
+                let current = activeItemIndex % items.count
+                let next = items.count > 1 ? (current + 1) % items.count : 0
+                slotIndices = activeSlot == 0 ? (current, next) : (next, current)
+                leavingSlot = nil
+                progress = 0
+                flipAngle = 0
+                isTransitioning = false
+            }
+        }
         // With live tiles off, each tile shows one picture and moves to the next whenever the hub comes back.
         .onChange(of: scheduler.returns) {
-            if !scheduler.isAnimated, items.count > 1 { index = (index + 1) % items.count }
+            if !scheduler.isAnimated, items.count > 1 {
+                let next = (activeItemIndex + 1) % items.count
+                let preload = (next + 1) % items.count
+                if activeSlot == 0 {
+                    slotIndices = (next, preload)
+                } else {
+                    slotIndices = (preload, next)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func slotView(slot: Int, itemIndex: Int) -> some View {
+        if items.indices.contains(itemIndex) {
+            let phase: TileChange.Phase = if let leavingSlot {
+                slot == leavingSlot ? .leaving : .incoming
+            } else {
+                slot == activeSlot ? .resting : .waiting
+            }
+            face(items[itemIndex])
+                .modifier(TileChange(style: turnStyle, edge: slideEdge, phase: phase, progress: progress))
         }
     }
 
     private func advance() {
-        guard items.count > 1, leaving == nil else { return }
-        let next = (index + 1) % items.count
+        guard items.count > 1, !isTransitioning else { return }
+        isTransitioning = true
+        let nextSlot = 1 - activeSlot
+        let nextItem = nextSlot == 0 ? slotIndices.0 : slotIndices.1
+        let preloadAfter = (nextItem + 1) % items.count
         turnStyle = style ?? Style.allCases.randomElement()!
         switch turnStyle {
         case .flip:
             withAnimation(.easeIn(duration: 0.18)) {
                 flipAngle = 90
             } completion: {
-                index = next
-                flipAngle = -90
-                withAnimation(.easeOut(duration: 0.24)) { flipAngle = 0 }
+                var instant = Transaction()
+                instant.disablesAnimations = true
+                withTransaction(instant) {
+                    activeSlot = nextSlot
+                    if nextSlot == 0 {
+                        slotIndices.1 = preloadAfter
+                    } else {
+                        slotIndices.0 = preloadAfter
+                    }
+                    flipAngle = -90
+                }
+                withAnimation(.easeOut(duration: 0.24)) {
+                    flipAngle = 0
+                } completion: {
+                    isTransitioning = false
+                }
             }
         case .slide, .zoom:
             slideEdge = [Edge.top, .bottom, .leading, .trailing].filter { $0 != slideEdge }.randomElement()!
-            var instant = Transaction()
-            instant.disablesAnimations = true
-            withTransaction(instant) {
-                leaving = index
-                index = next
-                progress = 0
-            }
-            // A slide comes in fast and settles slowly; a zoom grows steadily, fading at the end.
-            let animation: Animation = turnStyle == .slide
-                ? .timingCurve(0.2, 0.8, 0.1, 1, duration: 0.85)
-                : .easeIn(duration: 0.9)
-            Task { @MainActor in
-                withAnimation(animation) { progress = 1 } completion: { leaving = nil }
+            let animation: Animation = .timingCurve(0.2, 0.8, 0.1, 1, duration: 0.85)
+            withAnimation(animation) {
+                leavingSlot = activeSlot
+                activeSlot = nextSlot
+                progress = 1
+            } completion: {
+                var instant = Transaction()
+                instant.disablesAnimations = true
+                withTransaction(instant) {
+                    leavingSlot = nil
+                    progress = 0
+                    if nextSlot == 0 {
+                        slotIndices.1 = preloadAfter
+                    } else {
+                        slotIndices.0 = preloadAfter
+                    }
+                    isTransitioning = false
+                }
             }
         }
     }
 }
 
-/// One picture of a slide or zoom at `progress`. Slide: the incoming picture pushes in from `edge` and the leaving one
-/// goes out the opposite side, both solid. Zoom: the leaving picture grows toward you as if coming out of the tile and
-/// fades at the end, while the incoming one fades in underneath it.
-private struct TileChange: ViewModifier, Animatable {
+/// One picture of a slide or zoom at `progress`.
+/// - Slide: the incoming picture pushes in from `edge` and the leaving one goes out the opposite side, both solid.
+/// - Zoom: the leaving picture zooms out and dissolves on top while the incoming picture zooms into place behind it.
+struct TileChange: ViewModifier, Animatable {
+    enum Phase { case resting, waiting, incoming, leaving }
+
     let style: LiveTileStyle
     let edge: Edge
+    let phase: Phase
     var progress: CGFloat
-    let isLeaving: Bool
 
     var animatableData: CGFloat {
         get { progress }
         set { progress = newValue }
     }
 
+    static func zoomValues(progress: CGFloat, isLeaving: Bool) -> (scale: CGFloat, opacity: Double) {
+        let p = min(max(progress, 0), 1)
+        if isLeaving {
+            let opacity = p < 0.12 ? 1.0 : max(0.0, 1.0 - (p - 0.12) / 0.72)
+            return (scale: 1 - 0.16 * p, opacity: Double(opacity))
+        } else {
+            let opacity = min(1.0, p / 0.28)
+            return (scale: 1 + 0.16 * (1 - p), opacity: Double(opacity))
+        }
+    }
+
     func body(content: Content) -> some View {
-        switch style {
-        case .flip:
+        switch phase {
+        case .resting:
             content
-        case .slide:
-            let shift = isLeaving ? -progress : 1 - progress
-            content.visualEffect { [edge] content, proxy in
-                let size = proxy.size
-                let direction: CGSize = switch edge {
-                case .top: CGSize(width: 0, height: -size.height)
-                case .bottom: CGSize(width: 0, height: size.height)
-                case .leading: CGSize(width: -size.width, height: 0)
-                case .trailing: CGSize(width: size.width, height: 0)
-                }
-                return content.offset(x: direction.width * shift, y: direction.height * shift)
-            }
-        case .zoom:
-            if isLeaving {
+        case .waiting:
+            content
+                .opacity(0)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        case .incoming, .leaving:
+            let isLeaving = phase == .leaving
+            switch style {
+            case .flip:
                 content
-                    .scaleEffect(1 + 0.3 * progress)
-                    .opacity(progress < 0.65 ? 1 : 1 - (progress - 0.65) / 0.35)
-            } else {
-                content.opacity(progress < 0.6 ? 0 : (progress - 0.6) / 0.4)
+            case .slide:
+                let shift = isLeaving ? -progress : 1 - progress
+                content.visualEffect { [edge] content, proxy in
+                    let size = proxy.size
+                    let direction: CGSize = switch edge {
+                    case .top: CGSize(width: 0, height: -size.height)
+                    case .bottom: CGSize(width: 0, height: size.height)
+                    case .leading: CGSize(width: -size.width, height: 0)
+                    case .trailing: CGSize(width: size.width, height: 0)
+                    }
+                    return content.offset(x: direction.width * shift, y: direction.height * shift)
+                }
+            case .zoom:
+                let values = Self.zoomValues(progress: progress, isLeaving: isLeaving)
+                content
+                    .scaleEffect(values.scale)
+                    .opacity(values.opacity)
             }
         }
     }

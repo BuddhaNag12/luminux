@@ -31,6 +31,22 @@ struct TileShuffleTests {
         #expect(TileShuffle.withPeeks([Int](), every: 3) { $0 = 0 }.isEmpty)
     }
 
+    @Test func aDateComesNowAndThenAndStaysUntilItsSlotChanges() {
+        // The date waits for a slot other than the title's (0), stays until slot 2 changes again, then waits again.
+        let steps = Array(repeating: ["p", "p", "p"], count: 7)
+        let changed: [Int?] = [nil, 0, 2, 1, 0, 1, 2]
+        let dated = TileShuffle.withDates(steps, changed: changed, every: 2, avoiding: 0, date: "d")
+        #expect(dated.map { $0.firstIndex(of: "d") } == [nil, nil, 2, 2, 2, 2, nil])
+    }
+
+    @Test func historyCountsChangesAndKeepsWhatLeft() {
+        let history = TileShuffle.history(["a", "a", "b", "b", "c"])
+        #expect(history.map(\.changes) == [0, 0, 1, 1, 2])
+        #expect(history.map(\.before) == [nil, nil, "a", "a", "b"])
+        #expect(history.map(\.changedAt) == [nil, nil, 2, 2, 4])
+        #expect(TileShuffle.history([String]()).isEmpty)
+    }
+
     @Test func fewerPhotosThanSlotsStillFillsTheTile() {
         let steps = TileShuffle.steps(pool: ["a", "b"], slots: 4, count: 10)
         #expect(steps.allSatisfy { $0.slots.count == 4 })
